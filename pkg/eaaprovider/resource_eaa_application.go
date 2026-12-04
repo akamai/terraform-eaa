@@ -1434,6 +1434,14 @@ func resourceEaaApplicationUpdate(ctx context.Context, d *schema.ResourceData, m
 		}
 	}
 
+	// Handle edge authentication before the final PUT — the edge cookie key must be included in the update.
+	if appUpdateReq.AdvancedSettings.EdgeAuthenticationEnabled == client.STR_TRUE {
+		logging.Debug(ctx, "edge_authentication_enabled=true: calling UpdateEdgeAuthentication in UPDATE flow", tags)
+		if edgeKeyErr := appUpdateReq.ApplyEdgeAuthKeys(ctx, eaaclient); edgeKeyErr != nil {
+			return append(warningDiags, logging.DiagFromErr(edgeKeyErr, tags, "edge key request failed")...)
+		}
+	}
+
 	// Handle G2O before the final PUT — G2O generates keys that must be included in the update.
 	if appUpdateReq.AdvancedSettings.G2OEnabled == client.STR_TRUE {
 		logging.Debug(ctx, "g2o_enabled=true: calling UpdateG2O in UPDATE flow", tags)
