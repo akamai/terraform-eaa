@@ -961,15 +961,33 @@ func TestConfigureAdvancedSettings_EdgeAuthCreateDance(t *testing.T) {
 
 	var putCount int
 
-	t.Run("isCreate_true_edge_auth_enabled_does_two_PUTs", func(t *testing.T) {
+	edgeKeyResp := EdgeAuthResponse{
+		EdgeCookieKey: "generated-cookie-key",
+		SLAObjectURL:  "generated-sla-url",
+	}
+
+	t.Run("isCreate_true_edge_auth_enabled_dance_then_edge_key", func(t *testing.T) {
 		putCount = 0
+		var edgeKeyCount int
+		var callOrder []string
+		var lastPutBody map[string]interface{}
 		pr := newPathRouter(t)
 		pr.Handle("GET", "/crux/v1/mgmt-pop/apps/app-42", jsonHandler(http.StatusOK, appGetResp))
 		pr.Handle("PUT", "/crux/v1/mgmt-pop/apps/app-42", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			putCount++
+			callOrder = append(callOrder, "PUT")
+			lastPutBody = nil
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&lastPutBody))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			json.NewEncoder(w).Encode(map[string]interface{}{"name": "my-app"})
+		}))
+		pr.Handle("POST", "/crux/v1/mgmt-pop/apps/app-42/edgekey", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			edgeKeyCount++
+			callOrder = append(callOrder, "EDGEKEY")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(edgeKeyResp)
 		}))
 		ec := newTestClient(t, pr)
 
@@ -985,10 +1003,67 @@ func TestConfigureAdvancedSettings_EdgeAuthCreateDance(t *testing.T) {
 
 		err := ConfigureAdvancedSettings(context.Background(), "app-42", d, ec, true)
 		require.NoError(t, err)
-		assert.Equal(t, 2, putCount, "expected two PUT calls for edge auth create dance")
+		assert.Equal(t, 3, putCount, "expected 3 PUTs: edge_auth=false, edge_auth=true, edge key")
+		assert.Equal(t, 1, edgeKeyCount, "expected 1 edgekey POST call")
+		assert.Equal(t, []string{"PUT", "PUT", "EDGEKEY", "PUT"}, callOrder, "edge key must be generated after the edge auth dance")
+
+		adv, ok := lastPutBody["advanced_settings"].(map[string]interface{})
+		require.True(t, ok, "final PUT must contain advanced_settings")
+		assert.Equal(t, "generated-cookie-key", adv["edge_cookie_key"])
+		assert.Equal(t, "generated-sla-url", adv["sla_object_url"])
+		assert.Equal(t, "true", adv["edge_authentication_enabled"])
 	})
 
-	t.Run("isCreate_false_edge_auth_enabled_does_one_PUT", func(t *testing.T) {
+	t.Run("edge_key_error_is_returned", func(t *testing.T) {
+		pr := newPathRouter(t)
+		pr.Handle("GET", "/crux/v1/mgmt-pop/apps/app-42", jsonHandler(http.StatusOK, appGetResp))
+		pr.Handle("PUT", "/crux/v1/mgmt-pop/apps/app-42", jsonHandler(http.StatusOK, map[string]interface{}{"name": "my-app"}))
+		pr.Handle("POST", "/crux/v1/mgmt-pop/apps/app-42/edgekey", errorJSONHandler(http.StatusBadRequest, "edge key failed"))
+		ec := newTestClient(t, pr)
+
+		d := schema.TestResourceDataRaw(t, advancedSchema, map[string]interface{}{
+			"name":         "my-app",
+			"description":  "",
+			"host":         "",
+			"auth_enabled": "false",
+			"advanced_settings": map[string]interface{}{
+				"edge_authentication_enabled": "true",
+			},
+		})
+
+		err := ConfigureAdvancedSettings(context.Background(), "app-42", d, ec, true)
+		require.ErrorIs(t, err, ErrAppUpdate)
+	})
+
+	t.Run("isCreate_false_edge_auth_enabled_does_one_PUT_plus_edge_key", func(t *testing.T) {
+		putCount = 0
+		pr := newPathRouter(t)
+		pr.Handle("GET", "/crux/v1/mgmt-pop/apps/app-42", jsonHandler(http.StatusOK, appGetResp))
+		pr.Handle("PUT", "/crux/v1/mgmt-pop/apps/app-42", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			putCount++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(map[string]interface{}{"name": "my-app"})
+		}))
+		pr.Handle("POST", "/crux/v1/mgmt-pop/apps/app-42/edgekey", jsonHandler(http.StatusOK, edgeKeyResp))
+		ec := newTestClient(t, pr)
+
+		d := schema.TestResourceDataRaw(t, advancedSchema, map[string]interface{}{
+			"name":         "my-app",
+			"description":  "",
+			"host":         "",
+			"auth_enabled": "false",
+			"advanced_settings": map[string]interface{}{
+				"edge_authentication_enabled": "true",
+			},
+		})
+
+		err := ConfigureAdvancedSettings(context.Background(), "app-42", d, ec, false)
+		require.NoError(t, err)
+		assert.Equal(t, 2, putCount, "expected one settings PUT plus one PUT for the generated edge key")
+	})
+
+	t.Run("isCreate_false_edge_auth_disabled_does_one_PUT", func(t *testing.T) {
 		putCount = 0
 		pr := newPathRouter(t)
 		pr.Handle("GET", "/crux/v1/mgmt-pop/apps/app-42", jsonHandler(http.StatusOK, appGetResp))
@@ -1006,13 +1081,14 @@ func TestConfigureAdvancedSettings_EdgeAuthCreateDance(t *testing.T) {
 			"host":         "",
 			"auth_enabled": "false",
 			"advanced_settings": map[string]interface{}{
-				"edge_authentication_enabled": "true",
+				"edge_authentication_enabled": "false",
 			},
 		})
 
+		// No edgekey route registered: the path router fails the test on any unexpected request.
 		err := ConfigureAdvancedSettings(context.Background(), "app-42", d, ec, false)
 		require.NoError(t, err)
-		assert.Equal(t, 1, putCount, "expected one PUT call for non-create flow")
+		assert.Equal(t, 1, putCount, "expected one PUT and no edgekey call when edge auth is disabled")
 	})
 
 	t.Run("isCreate_true_edge_auth_false_does_one_PUT", func(t *testing.T) {
@@ -1042,18 +1118,27 @@ func TestConfigureAdvancedSettings_EdgeAuthCreateDance(t *testing.T) {
 		assert.Equal(t, 1, putCount, "expected one PUT call when edge auth is false even on create")
 	})
 
-	t.Run("isCreate_true_edge_auth_and_g2o_does_g2o_after_dance", func(t *testing.T) {
+	t.Run("isCreate_true_edge_auth_and_g2o_does_keys_after_dance", func(t *testing.T) {
 		putCount = 0
 		var g2oCount int
 		var callOrder []string
+		var lastPutBody map[string]interface{}
 		pr := newPathRouter(t)
 		pr.Handle("GET", "/crux/v1/mgmt-pop/apps/app-42", jsonHandler(http.StatusOK, appGetResp))
 		pr.Handle("PUT", "/crux/v1/mgmt-pop/apps/app-42", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			putCount++
 			callOrder = append(callOrder, "PUT")
+			lastPutBody = nil
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&lastPutBody))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			json.NewEncoder(w).Encode(map[string]interface{}{"name": "my-app"})
+		}))
+		pr.Handle("POST", "/crux/v1/mgmt-pop/apps/app-42/edgekey", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			callOrder = append(callOrder, "EDGEKEY")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(edgeKeyResp)
 		}))
 		pr.Handle("POST", "/crux/v1/mgmt-pop/apps/app-42/g2o", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			g2oCount++
@@ -1081,9 +1166,16 @@ func TestConfigureAdvancedSettings_EdgeAuthCreateDance(t *testing.T) {
 
 		err := ConfigureAdvancedSettings(context.Background(), "app-42", d, ec, true)
 		require.NoError(t, err)
-		assert.Equal(t, 3, putCount, "expected 3 PUTs: edge_auth=false, edge_auth=true, g2o keys")
+		assert.Equal(t, 3, putCount, "expected 3 PUTs: edge_auth=false, edge_auth=true, edge+g2o keys")
 		assert.Equal(t, 1, g2oCount, "expected 1 G2O POST call")
-		assert.Equal(t, []string{"PUT", "PUT", "G2O", "PUT"}, callOrder, "G2O must happen after edge auth dance")
+		assert.Equal(t, []string{"PUT", "PUT", "EDGEKEY", "G2O", "PUT"}, callOrder, "edge key and G2O must happen after edge auth dance, persisted by one PUT")
+
+		adv, ok := lastPutBody["advanced_settings"].(map[string]interface{})
+		require.True(t, ok, "final PUT must contain advanced_settings")
+		assert.Equal(t, "generated-cookie-key", adv["edge_cookie_key"])
+		assert.Equal(t, "generated-sla-url", adv["sla_object_url"])
+		assert.Equal(t, "generated-key", adv["g2o_key"])
+		assert.Equal(t, "generated-nonce", adv["g2o_nonce"])
 	})
 
 	t.Run("isCreate_true_g2o_without_edge_auth_does_g2o_after_first_PUT", func(t *testing.T) {
