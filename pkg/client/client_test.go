@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -16,35 +17,83 @@ import (
 
 func TestSendAPIRequest(t *testing.T) {
 	tests := map[string]struct {
-		in         interface{}
-		wantErrIs  error
-		handler    http.HandlerFunc
-		checkQuery func(t *testing.T, query string)
-		checkOut   func(t *testing.T, out map[string]string)
-		method     string
-		wantStatus int
-		global     bool
-		wantErr    bool
+		in               interface{}
+		wantErrIs        error
+		handler          http.HandlerFunc
+		wantQuery        url.Values
+		checkOut         func(t *testing.T, out map[string]string)
+		method           string
+		urlQuery         string
+		accountSwitchKey string
+		wantStatus       int
+		global           bool
+		noContract       bool
+		wantErr          bool
 	}{
 		"GET_adds_contract_and_expand": {
 			method:     http.MethodGet,
 			global:     false,
 			handler:    jsonHandler(http.StatusOK, map[string]string{"ok": "true"}),
 			wantStatus: http.StatusOK,
-			checkQuery: func(t *testing.T, query string) {
-				assert.Contains(t, query, "contractId=test-contract")
-				assert.Contains(t, query, "expand=true")
-				assert.Contains(t, query, "limit=0")
-			},
+			wantQuery:  url.Values{"contractId": {"test-contract"}, "expand": {"true"}, "limit": {"0"}},
 		},
-		"GET_global_skips_query_params": {
+		"GET_global_adds_contract_but_skips_expand_and_limit": {
 			method:     http.MethodGet,
 			global:     true,
 			handler:    jsonHandler(http.StatusOK, map[string]string{"result": "ok"}),
 			wantStatus: http.StatusOK,
-			checkQuery: func(t *testing.T, query string) {
-				assert.NotContains(t, query, "contractId")
+			wantQuery:  url.Values{"contractId": {"test-contract"}},
+		},
+		"GET_global_keeps_existing_params_and_overrides_contract": {
+			method:           http.MethodGet,
+			global:           true,
+			urlQuery:         "shared=true&contractId=stale",
+			accountSwitchKey: "test-switch-key",
+			handler:          jsonHandler(http.StatusOK, map[string]string{"result": "ok"}),
+			wantStatus:       http.StatusOK,
+			wantQuery: url.Values{
+				"shared":           {"true"},
+				"contractId":       {"test-contract"},
+				"accountSwitchKey": {"test-switch-key"},
 			},
+		},
+		"GET_empty_contract_and_switch_key_omitted": {
+			method:     http.MethodGet,
+			global:     false,
+			noContract: true,
+			handler:    jsonHandler(http.StatusOK, map[string]string{"ok": "true"}),
+			wantStatus: http.StatusOK,
+			wantQuery:  url.Values{"expand": {"true"}, "limit": {"0"}},
+		},
+		"GET_global_empty_contract_and_switch_key_omitted": {
+			method:     http.MethodGet,
+			global:     true,
+			noContract: true,
+			handler:    jsonHandler(http.StatusOK, map[string]string{"ok": "true"}),
+			wantStatus: http.StatusOK,
+			wantQuery:  url.Values{},
+		},
+		"POST_global_adds_contract_and_switch_key": {
+			method:           http.MethodPost,
+			global:           true,
+			accountSwitchKey: "test-switch-key",
+			handler:          jsonHandler(http.StatusOK, map[string]string{"ok": "true"}),
+			wantStatus:       http.StatusOK,
+			wantQuery:        url.Values{"contractId": {"test-contract"}, "accountSwitchKey": {"test-switch-key"}},
+		},
+		"PUT_adds_contract_without_expand": {
+			method:     http.MethodPut,
+			global:     false,
+			handler:    jsonHandler(http.StatusOK, map[string]string{"ok": "true"}),
+			wantStatus: http.StatusOK,
+			wantQuery:  url.Values{"contractId": {"test-contract"}},
+		},
+		"DELETE_adds_contract_without_expand": {
+			method:     http.MethodDelete,
+			global:     false,
+			handler:    jsonHandler(http.StatusOK, map[string]string{"ok": "true"}),
+			wantStatus: http.StatusOK,
+			wantQuery:  url.Values{"contractId": {"test-contract"}},
 		},
 		"POST_sends_body": {
 			method: http.MethodPost,
@@ -59,6 +108,7 @@ func TestSendAPIRequest(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]string{"status": "created"})
 			},
 			wantStatus: http.StatusCreated,
+			wantQuery:  url.Values{"contractId": {"test-contract"}},
 		},
 		"unmarshals_response_into_out": {
 			method:     http.MethodGet,
@@ -88,13 +138,17 @@ func TestSendAPIRequest(t *testing.T) {
 				tt.handler(w, r)
 			})
 			ec := newTestClient(t, wrappedHandler)
+			ec.AccountSwitchKey = tt.accountSwitchKey
+			if tt.noContract {
+				ec.ContractID = ""
+			}
+			apiURL := "https://" + ec.Host + "/crux/v1/mgmt-pop/test"
+			if tt.urlQuery != "" {
+				apiURL += "?" + tt.urlQuery
+			}
 
 			var out map[string]string
-			resp, err := ec.SendAPIRequest(
-				context.Background(),
-				"https://"+ec.Host+"/crux/v1/mgmt-pop/test",
-				tt.method, tt.in, &out, tt.global,
-			)
+			resp, err := ec.SendAPIRequest(context.Background(), apiURL, tt.method, tt.in, &out, tt.global)
 			if requireErrIs(t, err, tt.wantErr, nil) {
 				if tt.wantErrIs != nil {
 					assert.True(t, errors.Is(err, tt.wantErrIs))
@@ -102,8 +156,10 @@ func TestSendAPIRequest(t *testing.T) {
 				return
 			}
 			assert.Equal(t, tt.wantStatus, resp.StatusCode)
-			if tt.checkQuery != nil {
-				tt.checkQuery(t, capturedQuery)
+			if tt.wantQuery != nil {
+				gotQuery, parseErr := url.ParseQuery(capturedQuery)
+				require.NoError(t, parseErr)
+				assert.Equal(t, tt.wantQuery, gotQuery)
 			}
 			if tt.checkOut != nil {
 				tt.checkOut(t, out)

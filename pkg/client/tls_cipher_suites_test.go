@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestGetTLSCipherSuites(t *testing.T) {
@@ -41,4 +43,19 @@ func TestGetTLSCipherSuites(t *testing.T) {
 			assert.Len(t, resp.TLSCipherSuite, 2)
 		})
 	}
+}
+
+func TestGetTLSCipherSuites_SendsContractID(t *testing.T) {
+	var capturedQuery string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedQuery = r.URL.RawQuery
+		jsonHandler(http.StatusOK, TLSCipherSuitesResponse{TLSSuiteName: "default"})(w, r)
+	})
+	ec := newTestClient(t, handler)
+
+	_, err := GetTLSCipherSuites(context.Background(), ec, "test-app-uuid")
+	require.NoError(t, err)
+	gotQuery, err := url.ParseQuery(capturedQuery)
+	require.NoError(t, err)
+	assert.Equal(t, url.Values{"contractId": {"test-contract"}}, gotQuery)
 }
