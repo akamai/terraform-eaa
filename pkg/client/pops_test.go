@@ -3,9 +3,11 @@ package client
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testPops() []Pop {
@@ -68,4 +70,19 @@ func TestGetPopUUID(t *testing.T) {
 			assert.Equal(t, tt.wantUUID, gotUUID)
 		})
 	}
+}
+
+func TestGetPops_SendsContractID(t *testing.T) {
+	var capturedQuery string
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedQuery = r.URL.RawQuery
+		jsonHandler(http.StatusOK, PopResponse{Pops: testPops()})(w, r)
+	})
+	ec := newTestClient(t, handler)
+
+	_, err := GetPops(context.Background(), ec)
+	require.NoError(t, err)
+	gotQuery, err := url.ParseQuery(capturedQuery)
+	require.NoError(t, err)
+	assert.Equal(t, url.Values{"shared": {"true"}, "contractId": {"test-contract"}}, gotQuery)
 }

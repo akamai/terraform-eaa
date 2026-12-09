@@ -32,16 +32,20 @@ type ErrorResponse struct {
 	ProblemID string `json:"problemId"`
 }
 
-// GetRequestOptions allows callers to customize GET query parameters in SendAPIRequest.
-// When fields are nil, SendAPIRequest applies defaults: Expand=true, Limit=0.
+// GetRequestOptions customizes the expand/limit query parameters that
+// SendAPIRequest adds to non-global GET requests; they are ignored for global
+// requests and non-GET methods. Nil fields default to Expand=true, Limit=0.
 type GetRequestOptions struct {
 	Expand *bool
 	Limit  *int
 }
 
 // SendAPIRequest signs and executes the request using the client edgegrid
-// config. Optional opts customize GET query handling (expand/limit); defaults
-// are Expand=true and Limit=0 when opts are not provided.
+// config. contractId and accountSwitchKey are always added when configured,
+// since accounts with multiple contracts reject requests without contractId.
+// global=true only suppresses expand/limit; it does not skip contract/account
+// scoping. When global is false, GET requests also get expand/limit; optional
+// opts customize them, defaulting to Expand=true and Limit=0.
 func (ec *EaaClient) SendAPIRequest(ctx context.Context, apiURL, method string, in, out interface{}, global bool, opts ...GetRequestOptions) (*http.Response, error) {
 	if len(opts) > 1 {
 		return nil, logging.Wrapf(ErrInvalidArgument, []logging.Tag{logging.TagAPI, logging.TagValidate}, "expected at most one GetRequestOptions, got %d", len(opts))
@@ -59,27 +63,23 @@ func (ec *EaaClient) SendAPIRequest(ctx context.Context, apiURL, method string, 
 		}
 	}
 
-	if !global {
-		parsedURL, err := url.Parse(apiURL)
-		if err != nil {
-			return nil, logging.Wrapf(err, []logging.Tag{logging.TagAPI, logging.TagMarshal}, "failed to parse API URL")
-		}
-		queryParams := parsedURL.Query()
-		if ec.ContractID != "" {
-			queryParams.Set("contractId", ec.ContractID)
-		}
-		if ec.AccountSwitchKey != "" {
-			queryParams.Set("accountSwitchKey", ec.AccountSwitchKey)
-		}
-		if method == http.MethodGet {
-			queryParams.Set("expand", strconv.FormatBool(*options.Expand))
-			queryParams.Set("limit", strconv.Itoa(*options.Limit))
-		}
-		parsedURL.RawQuery = queryParams.Encode()
-
-		apiURL = parsedURL.String()
-
+	parsedURL, err := url.Parse(apiURL)
+	if err != nil {
+		return nil, logging.Wrapf(err, []logging.Tag{logging.TagAPI, logging.TagMarshal}, "failed to parse API URL")
 	}
+	queryParams := parsedURL.Query()
+	if ec.ContractID != "" {
+		queryParams.Set("contractId", ec.ContractID)
+	}
+	if ec.AccountSwitchKey != "" {
+		queryParams.Set("accountSwitchKey", ec.AccountSwitchKey)
+	}
+	if !global && method == http.MethodGet {
+		queryParams.Set("expand", strconv.FormatBool(*options.Expand))
+		queryParams.Set("limit", strconv.Itoa(*options.Limit))
+	}
+	parsedURL.RawQuery = queryParams.Encode()
+	apiURL = parsedURL.String()
 
 	logging.Debug(ctx, "sending API request", []logging.Tag{logging.TagAPI}, map[string]any{"url": apiURL, "method": method})
 	r, err := http.NewRequest(method, apiURL, http.NoBody)
